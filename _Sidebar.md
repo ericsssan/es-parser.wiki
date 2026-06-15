@@ -8,7 +8,7 @@
 - [TypeScript and JSX](TypeScript-and-JSX)
 - [Semantic Analysis](Semantic-Analysis)
 - [Control-Flow Analysis](Control-Flow-Analysis)
-- [Performance and Concurrency](Performance-and-Concurrency)
+- [Performance](Performance-and-Concurrency)
 - [API Reference](API-Reference)
 - [Building and Integration](Building-and-Integration)
 - [Conformance and Testing](Conformance-and-Testing)

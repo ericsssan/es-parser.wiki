@@ -1,130 +1,134 @@
 # Architecture
 
-> **Who this is for:** parser engineers and performance readers — the design and
-> module map. Consumers can skip to [API Reference](API-Reference).
+es-parser is a three-phase pipeline — lex, parse, resolve — with one twist that
+shapes everything else: the parser emits a linear stream of semantic events as it
+runs, and the resolver replays that stream instead of walking the AST.
 
-es-parser is a four-phase pipeline — **lex → parse → (events) → resolve** — in
-which the third phase is not a tree walk but the replay of a linear event stream
-the parser produces as a by-product of parsing. The design is shaped by two
-goals: ESTree-compatible output for tooling, and throughput competitive with
-the fastest native JS parsers. Everything below follows from those two goals.
+```
+        bytes              tokens                 AST + event stream
+source ──────▶ Lexer ───────────▶ Parser ─────────────────────────▶ Resolver ──▶ SemanticResult
+                                     │                                   ▲
+                                     └──── scope / binding / reference ──┘
+                                           / control-flow events
+```
 
-## Module map
+Two goals drive the design. The output must be ESTree-compatible, so the
+JavaScript tooling ecosystem can consume the tree. And the implementation is
+built for throughput — struct-of-arrays storage, a single-pass lexer with a SIMD
+ASCII fast path, up-front buffer sizing, and the event stream below — to keep
+allocation and pointer-chasing off the parse path. Most of the choices below are
+one of those two goals cashed out.
 
-The public surface and internal modules (`src/root.zig`):
+## Modules
+
+The supported entry points are `Parser.parse` / `parseWithOptions` and the
+`semantic.SemanticAnalyzer` facade; everything else sits beneath them. `root.zig`
+re-exports the modules in two tiers: a **Stable** tier (`Lexer`, `Parser`, `ast`,
+`token`, `span`, `diagnostic`, `scope`, `symbol`, `reference`, `semantic`) and an
+**Advanced** tier (`code_path`, `layout`, `parent_builder`, `scope_events`,
+`event_resolver`, `scalar_lexer`, `debug`) for tooling that reaches under the
+facade.
 
 | Module | Role |
 |---|---|
-| `lexer.zig` | Tokenizer entry points (`tokenize*`) + keyword perfect-hash + numeric/identifier classification. The actual scan lives in `scalar_lexer.zig`. |
-| `lexer_helpers.zig` | `TokenizeResult`, `TokenizeOptions`, `CommentSink`, and shared scanning helpers (regex-allowed table, template chunk scan). |
-| `scalar_lexer.zig` | The single-pass scalar tokenizer (`tokenizeScalarFull`, `tokenizeScalarWithOptions`). |
-| `token.zig` | `Tag` (token kinds), `Language`, keyword maps, `isIdentChar`/`isNumericChar`. |
-| `unicode_id.zig`, `unicode_props.zig` | `ID_Start`/`ID_Continue` range tables and lookups. |
-| `parser.zig` | The `Parser` struct, statement grammar, the driver loop, error recovery, event emission, streaming hooks. |
-| `expressions.zig` | The Pratt expression engine (`pub fn`s called on `Parser`). |
+| `lexer.zig` | Tokenizer entry points, the keyword recognizer, numeric/identifier classification. |
+| `scalar_lexer.zig` | The single-pass scalar tokenizer that does the actual scan. |
+| `lexer_helpers.zig` | `TokenizeResult`, `TokenizeOptions`, the regex-allowed table, template-chunk scanning. |
+| `token.zig` | Token `Tag`, `Language`, keyword maps, character classification. |
+| `unicode_id.zig`, `unicode_props.zig` | `ID_Start` / `ID_Continue` range tables. |
+| `parser.zig` | The `Parser`, statement grammar, the driver loop, error recovery, event emission. |
+| `expressions.zig` | The Pratt expression engine. |
 | `typescript.zig` | TS type grammar, declarations, speculative parsing, the token-rewrite log. |
-| `jsx.zig` | JSX elements/fragments/attributes/children. |
-| `ast.zig` | `Node`, `NodeIndex`, the `extra_data` struct definitions, and the `Ast` container. |
-| `layout.zig` | Comptime `Node.Tag → ESTree name` table + C-ABI exports (`ez_tag_name`). |
-| `span.zig` | `Span`, `Location`, lazy `LineIndex`, `computeLineStarts` (SIMD). |
-| `diagnostic.zig` | `Diagnostic`, `Severity`, text/JSON formatters. |
-| `scope_events.zig` | The `Event` packed struct, `EventKind`, the growable `EventStream`. |
-| `event_resolver.zig` | Consumes the event stream → scope tree, symbol table, reference table, CFG. |
-| `code_path.zig` | The ESLint-style control-flow graph builder. |
-| `scope.zig`, `symbol.zig`, `reference.zig` | The SoA semantic tables produced by the resolver. |
-| `semantic.zig` | `SemanticAnalyzer` facade + `SemanticResult` + loop-exitability analysis + `ZeroingAllocator`. |
-| `parent_builder.zig` | On-demand parent-index construction (`buildParentsOnly`) + `parent_fixups` replay. |
-| `debug.zig`, `meta_compat.zig` | Debug dumps and Zig-version reflection shims. |
+| `jsx.zig` | JSX elements, fragments, attributes, children. |
+| `ast.zig` | `Node`, `NodeIndex`, the `extra_data` payload structs, the `Ast` container. |
+| `layout.zig` | The comptime `Tag → ESTree name` table and its C-ABI exports. |
+| `span.zig` | `Span`, `Location`, lazy line-index, SIMD line-start computation. |
+| `diagnostic.zig` | `Diagnostic`, `Severity`, text and JSON formatters. |
+| `scope_events.zig` | The `Event` packed struct, `EventKind`, the event stream. |
+| `event_resolver.zig` | Replays events into the scope tree, symbol table, reference table, and CFG. |
+| `code_path.zig` | The control-flow graph builder. |
+| `scope.zig`, `symbol.zig`, `reference.zig` | The SoA semantic tables. |
+| `semantic.zig` | The `SemanticAnalyzer` facade, `SemanticResult`, loop-exitability, the zeroing allocator. |
+| `parent_builder.zig` | On-demand parent-index construction. |
 
-`root.zig` splits these into a **Stable API** (`Lexer`, `Parser`, `ast`,
-`token`, `span`, `diagnostic`, `scope`, `symbol`, `reference`, `semantic`) and an
-**Advanced** tier (`code_path`, `layout`, `parent_builder`, `scope_events`,
-`event_resolver`, `scalar_lexer`, `debug`) for downstream tooling that reaches
-below the `semantic` facade.
+## Why a flat event stream beats a scope walk
 
-> **Note on `pub fn`.** Many `Parser` methods are `pub` only because the parser
-> is split across files (`expressions.zig`, `typescript.zig`, `jsx.zig` call
-> back into it); Zig requires `pub` to cross the file boundary. The supported
-> consumer surface is just `Parser.parse` / `parseWithOptions` /
-> `parseWithLanguage*`. Do not treat mid-parse helpers as API.
+Scope resolution in the JavaScript world is almost always a second tree walk:
+acorn parses, then eslint-scope walks the result to bind references. The cost
+hides there. Many nodes in real source — every literal,
+operator, and bit of structural punctuation — bind no name and reference nothing,
+yet the walk visits all of them, paying a tag dispatch and a cache-cold pointer
+chase per node just to learn each one has nothing to say.
 
-## Why an event stream instead of a tree walk
+es-parser skips it. The parser already knows, at the instant it happens, when a
+scope opens, a name binds, or an identifier is used — so it stamps a fixed-size
+event right there and keeps parsing. Scope collection rides on a pass that was
+already running; its marginal cost is one array append at the handful of points
+that matter, not a traversal of the whole tree.
 
-A conventional pipeline parses to a tree and then walks it for scope/binding
-resolution. A large fraction of nodes in real code carry no scope, binding, or
-reference significance — literals, operators, punctuation-bearing structure — so
-a full walk spends tag dispatch and cache misses on nodes that contribute
-nothing to scoping. (The design notes in `scope_events.zig` cite ~30% such nodes
-on `acorn.js` as the motivating measurement.)
-
-es-parser instead emits a **linear event stream** during the parse
-(`scope_events.zig`). Each event is a packed `u64`:
+What reaches the resolver is then a flat array, not a tree:
 
 ```zig
+// src/scope_events.zig:100
 pub const Event = packed struct(u64) {
-    kind: EventKind,  // ~35 variants — scope_open/close, declare, reference,
-    aux:  u8,         //   terminator, branch_*/if_*/cond_*, loop_*, try_*,
-    _pad: u16 = 0,    //   switch_*, logical_*, label_*, nop
-    node: u32,        // NodeIndex the event refers to
+    kind: EventKind,  // discriminator
+    aux:  u8,         // sub-kind for this event
+    _pad: u16 = 0,    // low bit: scope strict-mode flag on scope_open
+    node: u32,        // the NodeIndex this event describes
 };
 ```
 
-`kind` is the discriminator — the full control-flow family (`branch_*`, `loop_*`,
-`try_*`, `switch_*`, `logical_*`, `cond_*`, `if_*`, `label_*`, `nop`) are
-**`EventKind` members**, which is what lets the resolver reconstruct the CFG from
-the stream. `aux` carries the *sub-kind* for a given `kind` — `ScopeKind` for
-`scope_open`, `BindingKind` for `declare`, `ReferenceKind` for `reference`,
-loop/branch flags otherwise; `_pad` is unused. Eight events per 64-byte cache
-line. The resolver (`event_resolver.zig`) consumes this stream in a single
-forward pass — no recursion, no per-node tag dispatch, no visiting of literals —
-and builds the scope tree, symbol table, reference table, and the CFG. The event
-payload is deliberately minimal: names are resolved lazily from a node's
-`main_token`, so the stream stays dense.
+    kind   35 variants (scope_events.zig:21): scope open/close, declare,
+           reference, and the CFG
+           markers branch_* / loop_* / try_* / switch_* / logical_* / cond_* /
+           if_* / label_* / nop — enough to rebuild scopes AND the CFG
+    aux    refines the event: a ScopeKind, BindingKind, or ReferenceKind
+    node   the AST node; names are read lazily from the node, so the event
+           itself stays one word — eight events to a 64-byte cache line
 
-This is the central architectural decision. It is what makes the scope/symbol
-phase cheap, and it is why `Parser.parse` turns event emission on by default —
-the returned `Ast` is ready for the fast-path analyzer with no separate
-tree-walk pass.
+The resolver streams this array front to back — an iterative loop dispatching on
+each event's `kind`, over the scope-relevant events only, not a recursive descent
+over every AST node, and touching no literals — and builds the scope tree, symbol
+table, reference table, and CFG, finishing reference resolution in a short retry
+pass. The win is in the cost model: the conventional second *O(n)* tree walk is
+replaced by *O(k)* event emits during the parse and an *O(k)* replay (*k* the
+scope-relevant subset), plus the reference passes (an *O(refs)* counting sort and
+the unresolved-reference retry). Because the stream is produced during the parse,
+`Parser.parse` emits it by default, and the returned AST is ready for the analyzer
+with nothing in between.
 
-## Memory strategy
+## Memory
 
-- **SoA everywhere.** Nodes, tokens, scopes, symbols, and references are all
-  `std.MultiArrayList` (column-wise). A pass that needs only one field (e.g.
-  every symbol's `name`, or every reference's `symbol_id`) streams a dense
-  column without dragging unrelated fields through cache. See
-  [AST and Memory Layout](AST-and-Memory-Layout).
-- **Flat side tables.** Variable-arity children live in a single
-  `extra_data: []u32`; a node stores a `SubRange{ start, end }` (or a typed
-  `ExtraIndex`) into it rather than owning a heap list.
-- **Unmanaged collections.** Per Zig 0.16+ convention the allocator is passed
-  explicitly to each mutating call; the structures hold no allocator except
-  where ergonomics demand it (`ScopeTree`, `SymbolTable`, `ReferenceTable`,
-  `LineIndex`).
-- **Pre-sizing from token count.** The parser sizes its `nodes`/`extra_data`
-  buffers to `tokens.len * 3/4` up front (~0.75 nodes/token, measured) so the
-  hot `addNode`/event-push paths hit `appendAssumeCapacity`. See
-  [Performance and Concurrency](Performance-and-Concurrency).
+The whole pipeline is built to keep data contiguous and allocation rare.
 
-## Diagnostics and recovery
+    SoA everywhere    nodes, tokens, scopes, symbols, references are each a
+                      MultiArrayList; a pass over one field streams a dense
+                      column and drags nothing else through cache
+    Flat side tables  variable-arity children live in one extra_data: []u32;
+                      a node holds a SubRange window into it, not a heap list
+    Pre-sized         nodes/extra_data sized to tokens.len * 3/4 (parser.zig:657)
+                      so addNode and event pushes write through cached pointers on
+                      the fast path; an overflow doubles the buffer and refreshes
+                      those pointers
+    Unmanaged         collections take the allocator per call; they store none
 
-Parsing never aborts on the first error. The parser runs in panic mode: on a
-`ParseError` it records a `Diagnostic`, resynchronizes to the next statement
-boundary (`synchronize`, SIMD-assisted), and inserts an `error_node` placeholder
-so the resulting `Ast` stays structurally usable. Diagnostics carry a
-four-tier `Severity` (`error`, `warning`, `info`, `hint`); consumers filter by
-severity. See [Parser](Parser#error-recovery) and
-[diagnostics](API-Reference#diagnostics).
+See [AST and Memory Layout](AST-and-Memory-Layout) and
+[Performance](Performance-and-Concurrency).
 
-## Concurrency model
+## Error recovery
 
-**Every path this library ships is single-threaded.** There is concurrency
-*scaffolding* — `StreamingHooks` for a lex‖parse(‖sem) pipeline (the parser-side
-pump is implemented; the lexer-side publish is not wired) and a
-`ScopeCfgParallel` scope/CFG split (the library's only `Thread.spawn`) — but none
-of it is driven by the default `parse`/`analyze` path, and `analyze` never calls
-the parallel resolver. The design *constraint* behind the scaffolding is still
-load-bearing for the single-threaded paths: shared buffers are pre-sized to safe
-upper bounds so they never realloc mid-parse (a realloc would invalidate raw
-column pointers — and would invalidate a consumer thread's pointers if streaming
-were wired). For the full status and what would need a driver, see
-[Performance and Concurrency](Performance-and-Concurrency#streaming-pipelines-scaffolding--not-wired-in-tree).
+Parsing never stops at the first error. On a parse error the parser records a
+`Diagnostic`, resynchronizes to the next statement boundary (`synchronize`, parser.zig:1842),
+and drops in an
+error-node placeholder so the tree stays structurally walkable for everything
+downstream. Diagnostics carry a four-tier `Severity` (diagnostic.zig:5) — error, warning, info,
+hint — and consumers filter by it. See [Parser](Parser#error-recovery).
+
+## Threading
+
+Every path es-parser executes is single-threaded. The token columns are the one
+buffer that never grows during a parse — the lexer finalizes them and the parser
+only borrows the slice — so the raw token pointers the hot paths cache stay valid
+for the whole parse (this is what keeps the in-place `>>`→`>` token rewrite safe).
+The node and event buffers are pre-sized to make growth rare and refresh their
+cached pointers on the cold path when it happens.

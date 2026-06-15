@@ -1,204 +1,131 @@
 # Lexer and Tokens
 
-> **Who this is for:** parser engineers and performance readers. Consumers only
-> need the token model (the table below) if they read tokens directly; the
-> keyword perfect-hash mechanics live in
-> [Internals](Internals-and-Contributing#keyword-perfect-hash-lexerzig).
-
-The lexer is a **single-pass scalar tokenizer** in `scalar_lexer.zig`. An older
-two-phase bitmap lexer once lived in `lexer.zig`; it has been retired, and
-`lexer.zig` now contains only the public `tokenize*` shims (which delegate to
-`scalar_lexer.tokenizeScalarFull`) plus the keyword perfect-hash and the
-numeric/identifier classification helpers. Token streams are byte-for-byte
-identical to what the retired bitmap lexer produced across the conformance
-corpus, except on inputs containing invalid UTF-8 (where identifier-span
-behavior is inherently position-dependent).
+The lexer is single-pass and scalar: one loop, one `switch` on the first byte of
+each token, producing a struct-of-arrays token list. SIMD is used only for the
+handful of inner scans where it pays — identifier runs, line-terminator hunts,
+comment and template bodies. `scalar_lexer.zig` does the work; `lexer.zig` is a
+thin shim over it (the two-phase bitmap lexer it once held has been retired).
 
 ## Entry points
 
-```zig
-// lexer.zig — thin shims over scalar_lexer
-pub fn tokenize(alloc, source) !TokenizeResult                          // .js, default opts
-pub fn tokenizeWithLanguage(alloc, source, lang: Language) !TokenizeResult
-pub fn tokenizeWithOptions(alloc, source, lang, is_module: bool) !TokenizeResult
-pub fn tokenizeWithAllOptions(alloc, source, lang, opts: TokenizeOptions) !TokenizeResult
-```
+`lexer.zig` exposes the public `tokenize*` functions, and each delegates to the
+scalar lexer:
 
-`TokenizeResult` (defined in `lexer_helpers.zig`) carries the token list plus
-optional comment trivia:
+    Lexer.tokenize(alloc, src)                    // .js, script mode    (lexer.zig:24)
+    Lexer.tokenizeWithLanguage(alloc, src, lang)  //                     (lexer.zig:27)
+    Lexer.tokenizeWithOptions(alloc, src, lang, is_module)  //           (lexer.zig:30)
+    Lexer.tokenizeWithAllOptions(...) ── delegates ─▶ scalar_lexer.tokenizeScalarFull
+                                                      (lexer.zig:33 → :42)
 
-```zig
-pub const TokenizeResult = struct {
-    tokens: TokenList,
-    comment_starts: []const u32,
-    comment_ends:   []const u32,
-    comment_kinds:  []const u8,   // 0 = line / HTML (Annex B), 1 = block
-    comment_count:  u32,
-    pub fn deinit(self: *TokenizeResult, allocator) void { … }
-};
+The driver is `tokenizeScalarWithOptions` (scalar_lexer.zig:532). Two wrappers
+sit on top: `tokenizeScalar` (:493) for the parse-only path, and
+`tokenizeScalarFull` (:501), which additionally collects comment trivia.
 
-pub const TokenizeOptions = struct {
-    is_module:          bool = false,
-    annex_b:            bool = true,                 // gate HTML comments
-    comment_sink:       ?*CommentSink = null,        // opt-in comment recording
-    publish_to:         ?*std.atomic.Value(usize) = null,  // streaming
-    publish_batch_mask: usize = PUBLISH_BATCH - 1,   // PUBLISH_BATCH = 1024
-};
-```
+## Tokens
 
-`scalar_lexer.tokenizeScalarFull` produces the `TokenizeResult`;
-`tokenizeScalarWithOptions` is the core implementation.
+A token is five SoA columns (scalar_lexer.zig:898):
 
-## Token representation
+    tag                 Tag (enum(u8))
+    start               u32 — byte offset into source
+    len                 u32 — byte length
+    has_newline_before  bool — drives ASI and the regex/division decision
+    has_unicode_escape  bool — set for names containing \uXXXX
 
-Tokens are stored column-wise (`Ast.TokenList = std.MultiArrayList(...)`):
-
-| Field | Type | Meaning |
-|---|---|---|
-| `tag` | `token.Tag` (`u8`) | token kind |
-| `start` | `u32` | byte offset of the token start |
-| `len` | `u32` | byte length (`end = start + len`) |
-| `has_newline_before` | `bool` | a line terminator separates this token from the previous one (drives ASI) |
-| `has_unicode_escape` | `bool` | the token text contains a `\u` escape (lets the parser skip a backslash scan in reserved-word checks) |
-
-`token.Tag` (`enum(u8)`, asserted `@sizeOf(Tag) == 1`) enumerates literals,
-identifier, all reserved keywords (`kw_*`), the TS contextual keywords
-(`kw_interface`, `kw_type`, `kw_namespace`, `kw_declare`, `kw_abstract`,
-`kw_implements`, `kw_readonly`, `kw_keyof`, `kw_infer`, `kw_is`, `kw_asserts`,
-`kw_override`, `kw_satisfies`, `kw_module`, `kw_unique`), punctuation, operators,
-assignment operators, `jsx_text`, and the specials `eof`, `invalid`,
-`escaped_keyword`, `at_sign`, `hashbang`. Templates are four tags —
-`template_head` (`` `…${ ``), `template_middle` (`}…${`), `template_tail`
-(`}…\``), and `template_no_sub` (`` `…` ``).
-
-`Tag` carries helpers: `lexeme()` (the canonical text for keywords/punctuators,
-`null` for value-bearing tokens), `isAssignment()`, `isKeyword()`, and
-`isTsContextualKeyword()`.
+Because the token list is a `MultiArrayList`, each column is contiguous — ASI, for
+instance, streams `has_newline_before` alone. **Tokens are owned by the
+`TokenizeResult`, not the `Ast`** (lexer_helpers.zig:29); the caller frees the
+lexer result separately. `TokenizeResult` also carries the optional comment trivia
+as parallel `comment_starts` / `comment_ends` / `comment_kinds` columns
+(lexer_helpers.zig:22). The lexer does **not** compute line starts — those are
+built lazily on the first diagnostic by `span.LineIndex` (span.zig:79).
 
 ## The scan loop
 
-`tokenizeScalarWithOptions` pre-sizes the token list to
-`max(src.len / 2 + 16, 64)` and keeps the hot state in locals (`i`, `prev_kind`,
-`saw_nl`, `at_line_start`). Because the token list is a `MultiArrayList`, the
-loop caches raw column pointers (`p_tag`, `p_start`, `p_len`, `p_nl`, `p_esc`)
-and refreshes them only when the buffer grows (geometric `cap*2 + 16`).
+After hashbang handling (`#!`, valid only at byte 0), the loop dispatches on the
+first byte (scalar_lexer.zig:579). Whitespace, newlines (`\r\n` coalesced), and
+ASCII identifier-start bytes are peeled out *ahead* of the jump table; the
+identifier branch is deliberately kept off the `switch` to avoid a branch-target
+misprediction on the hottest token class. Everything else — single-char
+operators, digits, strings, templates, `/`, `<`, `-`, `.`, `\`, and the
+high-byte / Unicode cases — goes through one `switch (c)` (scalar_lexer.zig:623),
+a single indirect branch. A shared tail writes the token through cached column
+pointers and maintains JSX depth.
 
-Dispatch is **per-first-byte**. The identifier case is peeled out as a direct
-hot-path branch *before* the general `switch`, because identifiers dominate real
-code and a leading branch predicts better than a jump-table entry on mixed
-input. Everything else (digits, quotes, `/`, `` ` ``, punctuation, high bytes,
-whitespace, `<` in JSX) falls through the switch.
+## SIMD scans
 
-### SIMD ASCII-identifier fast path
+Every vector scan is 16 bytes wide (`@Vector(16, u8)`), each with a scalar tail:
 
-`asciiIdentEnd(src, start, n)` scans an identifier run 16 bytes at a time
-(`@Vector(16, u8)`):
+    asciiIdentEnd        identifier run → first non-[A-Za-z0-9_$] via @ctz   (scalar_lexer.zig:223)
+    lineTerminatorScan   \n / \r / 0xE2 (LS/PS lead byte)                     (scalar_lexer.zig:90)
+    blockCommentEnd      * / \n / \r / 0xE2                                   (lexer_helpers.zig:82)
+    templateChunkEnd     ` / \ / $                                           (lexer_helpers.zig:135)
+    span.computeLineStarts   \n / \r / 0xE2                                   (span.zig:85)
 
-1. load 16 bytes;
-2. lowercase via `c | 0x20`, test `[a-z]` as the range `[0x61, 0x7A]`, test
-   `[0-9]` as `[0x30, 0x39]`, test `_`/`$` by equality;
-3. OR the masks; the first non-identifier byte is `@ctz(~mask)`;
-4. scalar-finish the tail.
-
-The returned end is the first byte that is **not** in `[A-Za-z0-9_$]` — which
-means any `0x80+` byte or a `\` stops the fast path. A pure-ASCII identifier
-(the overwhelmingly common case) is then a single keyword-hash lookup; only
-identifiers containing `\u` escapes or Unicode continue bytes drop to the slow
-`scanIdentRun` path, which decodes UTF-8 and consults the `ID_Continue` tables in
-`unicode_id.zig`.
-
-The same 16-byte vector idiom appears in `lineTerminatorScan` (comment/regex line
-scanning) and in `span.computeLineStarts` (lazy line index), each searching for
-`\n`, `\r`, or a `0xE2` lead (the UTF-8 prefix of U+2028 LS / U+2029 PS).
-
-### Keyword recognition
-
-After an identifier run, `lexer.keywordLookup(text, ts)` classifies it with a
-**hand-rolled perfect hash** rather than a hash-map probe: a length gate, an O(1)
-comptime first-char bitset, then a narrow dispatch comparing each candidate as a
-single packed `u64` word — at most ~2 comparisons per lookup. The `ts` flag
-selects whether the TS contextual keywords participate (`type`, `keyof`,
-`satisfies`, …); in plain JS they stay `identifier`. After `.`/`?.` the keyword
-test is skipped entirely — the next identifier is a property name. (Mechanics:
-[Internals](Internals-and-Contributing#keyword-perfect-hash-lexerzig).)
+Whitespace skipping in the main loop is scalar, not vectorized.
 
 ## Regex vs. division
 
-`/` is context-sensitive: `/re/` is a regex literal where an expression may
-begin, and the division operator otherwise. The lexer decides from the previous
-significant token via `Lex.regexAllowed(prev)`. The full allow-set (read the
-switch, not this prose): `eof` (regex at start of input); the brackets `(` `[`
-`{`; `;` `,` `:`; `=>`; `?` and `?.`; `=` and every compound assignment; all the
-binary/unary/relational/equality/logical operators (`+ - * / % ** & | ^ ~ ! <
-> << >> >>> == != === !== <= >= && || ??`); the expression-leading keywords
-(`return`, `typeof`, `void`, `delete`, `throw`, `new`, `in`, `instanceof`,
-`await`, `case`); and `template_head`/`template_middle` (inside `${…}`).
-Otherwise `/` and `/=` are operators. (Note `yield` is *not* in the set.) This is
-why the lexer must track `prev_kind` — tokenization is not context-free at the
-`/` boundary.
+A `/` after a value is division; after an operator or keyword it opens a regex
+literal. The lexer decides from the previous token's tag via `regexAllowed`
+(lexer_helpers.zig:248) — where "previous tag" is normalized first: a keyword used
+as a property name after `.` / `?.` is recorded as an identifier, so `x.in / y`
+divides. The complete set is in source; the easy-to-miss members
+are `eof`, `arrow` (`=>`), `question` (`?`), `question_dot` (`?.`), and
+`template_head` / `template_middle` (for `${ /re/ }`). `await` is in the set;
+**`yield` is not** — a `/` after `yield` lexes as division.
+
+In JSX, the rule is suppressed after `<` or `>` so that `</tag>` lexes its slash
+rather than starting a regex:
+
+    if (regexAllowed(prev) and !(is_jsx and (prev == .less_than or prev == .greater_than)))
+    // scalar_lexer.zig:779
 
 ## Template literals
 
-Templates nest through `${ … }`, tracked up to 16 levels deep
-(`brace_d: [16]u32`); deeper nesting is not pushed onto the depth stack. The lexer keeps a
-`tmpl_depth` stack (capped at 16) and a per-level brace counter `brace_d[]`:
-
-- `` ` `` calls `templateChunkEnd`, which scans to the next `` ` ``, `\`
-  (escape), or `${`; the result says whether the chunk continues into an
-  interpolation. It emits `template_head` (more to come) or `template_no_sub`.
-- inside an interpolation, `{` increments the current level's brace counter;
-- a `}` that closes the interpolation (brace counter back to zero at the current
-  template level) re-enters template scanning and emits `template_middle` or
-  `template_tail`, popping the level.
-
-This brace bookkeeping is what lets `` `${ {a:1} }` `` distinguish the object
-literal's braces from the interpolation's closing brace.
+Template nesting is tracked in a fixed `brace_d: [16]u32` with a `tmpl_depth`
+counter (scalar_lexer.zig:547). A `` ` `` with interpolation pushes a level only
+while `tmpl_depth < 16` (:662); inside a template, `{` bumps the current level's
+brace count and `}` either resumes chunk scanning at the interpolation boundary or
+closes a brace. `templateChunkEnd` SIMD-scans each chunk and reports whether it
+ended at `` ` `` (tail) or `${` (middle); an unterminated chunk becomes an
+`.invalid` token.
 
 ## JSX lexing
 
-When the language is `.jsx`/`.tsx`, the lexer tracks JSX structure so it can
-suppress regex and comment recognition inside tags and lex attribute strings and
-text correctly:
+In a JSX context the lexer hands tag structure to the parser as ordinary tokens
+and lexes element text through `scanStringJsx` (scalar_lexer.zig:36), which
+terminates JSX text and attribute strings at `<` and may span newlines. JSX text
+is therefore emitted as `.string_literal` tokens — the `.jsx_text` *token* tag
+that exists in `token.zig` is never produced by this lexer; the parser builds the
+`jsx_text_node` AST node from these tokens (see
+[TypeScript and JSX](TypeScript-and-JSX)). The emit tail tracks JSX tag depth and
+brace nesting so `<`, `>`, and `{ … }` headers are delimited correctly
+(scalar_lexer.zig:909).
 
-- `jsx_tag_depth` increments on a `<` that opens a tag (regex context and a
-  following tag-name start or `>`) and decrements when the tag header closes;
-- `jsx_brace_nest` tracks `{…}` expression containers inside a tag so a `>`
-  inside an attribute expression does not close the tag;
-- regex is specifically suppressed when the previous token was `<` or `>` in JSX
-  mode (layered on top of the normal `regexAllowed`), so `<` / `>` at tag
-  boundaries are never misread as the start of a regex;
-- string scanning has a JSX mode (`scanStringJsx`): JSX attribute strings may
-  span newlines, terminate at `<`, and treat `\` as a literal byte
-  (`jsx_no_escape`);
-- raw text between tags becomes `jsx_text` tokens, which the parser later
-  coalesces into `jsx_text_node`s.
+## Keyword recognition
 
-The parser owns the JSX *grammar*; the lexer only provides the context-correct
-token stream. See [TypeScript and JSX](TypeScript-and-JSX#jsx).
+Keyword recognition is a staged comparison, not a hash lookup — no hash is
+computed (a per-length first-char bitmask is indexed, then bytes are compared). `keywordLookup` (lexer.zig:210) gates in stages
+so an identifier, the common case, exits in a couple of comparisons:
 
-## Trivia: comments and line starts
+    1. length < 2 or > 10                        → identifier
+    2. first byte outside a..z                   → identifier
+    3. KW_FC_MASK[len] bit for first char unset  → identifier   (lexer.zig:178)
+    4. switch(len) → switch(first byte), then compare the candidate's bytes
+       packed little-endian into a u64 (loadU64 / pK)           (lexer.zig:77, :51)
 
-- **Comments** are recorded only when a `CommentSink` is supplied
-  (`opts.comment_sink`). The sink keeps three parallel arrays (start, end, kind);
-  Annex B HTML comments (`<!--`, `-->`) are gated by `is_module` and `annex_b`.
-- **Line starts are not produced by the lexer.** Location lookup is lazy: the
-  diagnostic layer builds a line-start table on first use via
-  `span.LineIndex`/`computeLineStarts`, so a clean file that reports no
-  diagnostics never pays for it. `computeLineStarts` counts every terminator —
-  `\n`, lone `\r`, `\r\n` (coalesced), U+2028, U+2029 — including those inside
-  strings, templates, and comments, matching `Location.fromLineStarts`.
+`KW_FC_MASK` is a comptime first-char bitset per length, and the packed-`u64`
+compare replaces a byte-by-byte `memcmp` with one integer equality. The hot path
+also skips the lookup entirely after `.` / `?.` — a property name is never a
+keyword — gated by `isPropertyAccess(prev)` (scalar_lexer.zig:621). The
+`token.keywords` / `token.ts_keywords` string maps are used only on the rare
+escaped-identifier path (`\u`-containing names).
 
-## Numeric and identifier validation
+## Comments
 
-`lexer.validateNumericLiteral` enforces the full numeric grammar after the span
-is taken: `0x`/`0o`/`0b` prefixes with at least one digit, BigInt `n` suffix
-rules (no fraction/exponent, not on legacy-octal), numeric separator `_` rules
-(no leading/trailing/double `_`, none adjacent to `.`/`e`/prefix), and decimal
-fraction/exponent shape. `isIdentStartAtPos` decodes multi-byte UTF-8 and
-consults `unicode_id.isIdStart`, explicitly excluding LS/PS, the BOM (U+FEFF),
-and Zs-category whitespace (`isUnicodeWhitespace`, which also treats U+0085 NEL
-as whitespace, matching TypeScript).
-
----
-
-Next: [AST and Memory Layout](AST-and-Memory-Layout) · [Parser](Parser)
+When a `CommentSink` is supplied (lexer_helpers.zig:41), the lexer records each
+comment as three parallel columns — `starts`, `ends`, `kinds` (kind 0 = line or
+Annex-B HTML, kind 1 = block) — and `tokenizeScalarFull` transfers them into the
+`TokenizeResult`. The parse-only path leaves the sink null and pays nothing for
+trivia. Unterminated block comments are emitted as `.invalid` tokens rather than
+recorded.

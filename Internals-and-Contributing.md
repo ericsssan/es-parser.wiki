@@ -1,187 +1,89 @@
 # Internals and Contributing
 
-> **Who this is for:** contributors modifying es-parser's internals. Everything
-> here is file-level mechanics that the conceptual pages deliberately summarize
-> rather than spell out. If you only *use* the library, you want
-> [API Reference](API-Reference); if you want the design, the per-subsystem pages
-> ([Parser](Parser), [Semantic Analysis](Semantic-Analysis),
-> [Control-Flow Analysis](Control-Flow-Analysis)) cover it at the right altitude.
+This page is for people changing es-parser's internals — the file-level mechanics
+the conceptual pages summarize. Every item is anchored to source; when prose and
+source disagree, the source wins.
 
-All of the below is read from the current source; when patching, re-verify
-against the file — comments can lag.
+## AST buffer ownership and the `*_cap` fields
 
----
+The parser builds `nodes` / `extra_data` / `scope_events` / `node_end_toks` /
+`parent_fixups` into over-sized buffers (pre-sized to `tokens.len * 3/4`,
+parser.zig:657) and hands them to the `Ast` without a shrinking realloc. Each
+buffer's true backing capacity is recorded in a paired `*_cap` field
+(`extra_data_cap`, `scope_events_cap`, …, ast.zig:728) so `deinit` frees the real
+allocation, not the logical length. Consumers never touch this — they call
+`Ast.deinit` — but a contributor who adds a transferred buffer must add its `_cap`
+and free it the same way. Tokens are the exception: the `Ast` borrows them and
+frees nothing.
 
-## AST buffer ownership (`ast.zig`)
+## The `ref_event_idx` sentinel
 
-Several `Ast` buffers are **transferred from the parser without a shrinking
-realloc**, so the live slice is a prefix of a larger backing allocation. Each
-such buffer has a companion `*_cap` field recording the true allocation size:
-`extra_data_cap`, `scope_events_cap`, `node_end_toks_cap`, `parent_fixups_cap`.
-`Ast.deinit` frees via `freeCapped`: when `cap > 0` it frees `ptr[0..cap]`;
-otherwise the slice was `toOwnedSlice`'d and `len` is the real size. **Tokens are
-not owned by `Ast`** — `deinit` never frees them; the `TokenizeResult` owns them.
+`ref_event_idx` maps a node to the reference event most recently emitted for it,
+so a speculative reference can be cancelled (an identifier that turns out to be an
+arrow parameter). It uses **0** as the "none" sentinel with a `+1` bias: the array
+is `@memset` to 0 (parser.zig:703), a write stores `event_idx + 1`
+(parser.zig:1335), and a read treats `0` as "none", otherwise using `idx - 1`
+(parser.zig:1681, :1747). The bias is what lets `0` be both the zero-initialized
+state and the "no event" sentinel.
 
----
+## The two JavaScript-only expression guards
 
-## Keyword perfect-hash (`lexer.zig`)
+Both live in `parseBinaryExpression` under `if (!p.is_ts)`:
 
-`keywordLookup(text, ts)` is a hand-rolled perfect hash, not a hash-map probe:
+    ?? mixing (expressions.zig:5968, :5975, :6024)
+      reject  ??  whose left  is logical_or / logical_and
+      reject  || / &&  whose left is nullish_coalesce
+      reject  ??  whose right is logical_or / logical_and
+    ** unary base (expressions.zig:5988)
+      reject  **  whose left ∈ { delete_expr, typeof_expr, void_expr,
+                                 logical_not, bitwise_not, unary_plus,
+                                 unary_minus, await_expr }
+      (prefix_inc / prefix_dec are intentionally NOT in the set)
 
-1. length gate: only lengths 2–10 can be keywords;
-2. first-char gate: a comptime bitset `KW_FC_MASK[len]` (bit `i` = letter `'a'+i`)
-   rejects in O(1) any first letter that begins no keyword of that length;
-3. `switch (len)` → `switch (text[0])`, each candidate compared as a single packed
-   `u64` word built by `pK`/`loadU64` (the keyword bytes little-endian-packed) —
-   at most ~2 comparisons per lookup;
-4. lengths 9–10 compare the first 8 bytes as a `u64` plus the trailing byte(s)
-   individually.
+## The token-rewrite log
 
-The `ts` flag gates whether TS contextual keywords participate. After `.`/`?.`
-(`isPropertyAccess`) the keyword test is skipped — the next identifier is a
-property name. `pK`/`loadU64` equivalence is asserted by a unit test.
+`recordTokMut` (parser.zig:8675) logs a `(idx, tag, start)` triple **only** while
+`record_tok_muts` is set — which it is during speculative type-argument parsing.
+The in-place rewrite (`tags_ptr[idx] = …`) is unconditional; the flag controls only
+whether it is journalled for `undoTokMuts`. A rewrite on a committed path is
+permanent and deliberately unlogged. If you add a speculative parse that mutates
+tokens, set and restore `record_tok_muts` around it (see `tryParseTsTypeArguments`,
+expressions.zig:7524) or your rewrite won't be undone on backtrack.
 
----
+## Resolver event-order invariant
 
-## Parser early-error guards (`expressions.zig`, `parseBinaryExpression`)
+The resolver's reference cache and undo machinery assume events arrive in a fixed
+order per scope: `scope_open` before the declares and references inside it, each
+matched by exactly one `scope_close`. `undo_stacks[depth]` restores `scope_map` and
+`ref_cache` on close, so an emitter that opens a scope without closing it — or
+emits a reference outside any open scope — corrupts visibility. Pair every emit
+when adding a construct that opens a scope.
 
-Both of the following are under an `if (!p.is_ts)` guard — in TS mode no syntax
-error is emitted (the parse proceeds; this file makes no claim about a downstream
-type error).
+## `checkRedeclarations`
 
-**`??` mixing** — three checks, all emitting
-`"Cannot mix '??' with '||' or '&&' without parentheses"` and returning
-`error.ParseError`:
+`checkRedeclarations` (event_resolver.zig:1398) runs only when `diagnose_redeclare`
+is set and returns immediately for TypeScript input
+(`if (ast.is_ts) return &.{};`, event_resolver.zig:1411). That bail is how TS declaration merging avoids false
+duplicates. On JavaScript it runs several passes: same-scope lexical
+duplicates, lexical-vs-`var` across the block/var boundary, duplicate block
+functions with the Annex B B.3.3.4 exemption, parameter-vs-body, and
+catch-param-vs-`var` per B.3.5.
 
-1. op is `?? ` (`question_question`) and the parsed **left** node is
-   `logical_or`/`logical_and`;
-2. op is `||`/`&&` (`pipe_pipe`/`ampersand_ampersand`) and the **left** node is
-   `nullish_coalesce`;
-3. op is `??` and the freshly-parsed **right** node is `logical_or`/`logical_and`.
+## CFG Result layout
 
-**`**` unary base** — when the operator is `**` (`asterisk_asterisk`) and the
-left node's tag is one of `delete_expr`, `typeof_expr`, `void_expr`,
-`logical_not`, `bitwise_not`, `unary_plus`, `unary_minus`, `await_expr`, emit
-`"Unary expression cannot be the left operand of exponentiation"` and return
-`error.ParseError`. `prefix_inc`/`prefix_dec` are intentionally absent — the
-spec's base is an `UpdateExpression`, which includes `++x`/`--x`.
+`CodePathBuilder.Result` (code_path.zig:1772) is flat SoA plus a moved-in arena —
+`finish` transfers the arena instead of copying each column, and `deinit` frees
+just the arena. A subtlety for anyone touching segment edges: of the prev-edge
+ranges, `all_prev` / `prev` / `collapsed_prev` are set at `createSegment` and never
+change, but `looped_prev` is written later by `markLooped` (code_path.zig:747) when
+a loop's back-edge is added. `Segment` is 36 bytes (9 × u32), SoA-stored.
 
----
+## Contributing notes
 
-## Parser event emission (`parser.zig`)
-
-When `emit_scope_events` is on, the `emit*` helpers append to the `EventStream`
-through a **hoisted write cursor** `ev_ptr`/`ev_len` (raw pointer + length) to
-avoid `ArrayList` struct indirection on the per-reference hot path; `ev_len` is
-declared `usize` so it sits in the same 8-byte alignment group as `ev_ptr` (same
-cache line). `ev_ptr` is initialized from the pre-allocated stream's pointer and
-`ev_len` starts at `0`; `ev_len` is synced back to `scope_events.events.items.len`
-at end of parse.
-
-`ref_event_idx: []u32` is a direct-mapped, node-indexed cache of the most recent
-reference event per node. **The sentinel is `0`, not `0xFFFF_FFFF`** (the
-`parser.zig` doc-comment claiming `0xFFFF_FFFF` is stale — read the code): the
-array is `@memset` to `0`, writes store `event_idx + 1`, reads test `if (idx == 0)
-return;` then use `idx - 1`, and cancellation resets to `0`. It makes
-`cancelReferenceForNode` and reference-kind upgrades (`read` → `read_write` for
-`x++`) O(1) instead of backward scans. Sized to `nodes.capacity` and grown with
-it.
-
-The token-rewrite log for TS angle brackets (`tok_mut_log`, `recordTokMut`,
-`undoTokMuts`, `TokMut{idx, tag, start}`) is covered in
-[TypeScript and JSX](TypeScript-and-JSX#backtracking-mechanism-2--the-token-rewrite-log);
-the speculative-state snapshots (`SpeculativeState`, `saveSpeculative`,
-`restoreSpeculative`, `checkpoint`/`restore`) are there too.
-
----
-
-## Resolver hot structures (`event_resolver.zig`)
-
-The single-pass walk (`resolveFullImpl`) keeps these (exact types):
-
-| Structure | Type | Role |
-|---|---|---|
-| `scope_map` | `std.HashMapUnmanaged(u64, SymbolId, NameHashCtx, 80)` | name-hash → currently-visible symbol, all live names |
-| `ref_cache` | `[512]RefCacheEntry` (`{hash: u64, sym: SymbolId}`, 12 B) | direct-mapped L1 (`hash & 511`) in front of `scope_map` |
-| `hoist_map` | `std.HashMapUnmanaged(u64, SymbolId, NameHashCtx, 80)` | name-hash combined with scope; O(1) ancestor probe in the retry pass |
-| `sym_to_canonical` | `ArrayListUnmanaged(SymbolId)` | routes var/function redeclarations to the first symbol |
-| `undo_stacks` | `[256]ArrayListUnmanaged(UndoEntry)` | per-depth LIFO; restores `scope_map`/`ref_cache` on `scope_close` |
-| `unresolved_refs` | `ArrayListUnmanaged(UnresolvedRef)` | refs not visible at use site, retried at end |
-
-`NameHashCtx` uses the custom max-load-percentage of 80. Resolution is two-phase:
-O(1) immediate (`ref_cache` → `scope_map`) during the walk; then a retry over
-`unresolved_refs` that walks the var-scope chain via `hoist_map` (O(1)/level) for
-hoisted forward refs, then the lexical chain for closure-captured `let`/`const`/
-`class` forward refs. Leftovers keep `symbol_id = .none`.
-
-### `checkRedeclarations` (only when `diagnose_redeclare`)
-
-**First line: `if (ast.is_ts) return &.{};`** — the entire pass is a no-op for
-TypeScript ASTs (declaration merging is handled by skipping the check wholesale,
-*not* by `BindingKind.canRedeclare`, which has zero callers). So
-`diagnose_redeclare` produces no diagnostics on `.ts`/`.tsx`/`.d.ts` input. For
-JS, it is a multi-pass scan over the built symbol table:
-
-1. same-scope duplicates — a lexical binding conflicts with any other binding;
-   two var-like bindings are fine;
-2. lexical-in-block vs `var` hoisting to the enclosing var-scope (avoids false
-   positives for nested functions);
-3. duplicate plain `FunctionDeclaration`s in a block — with the Annex B B.3.3.4
-   exemption (sloppy + non-strict, both plain, neither generator/async);
-4. parameter vs body-block lexical;
-5. pattern catch-param vs `var` in the catch body (the B.3.5 simple-identifier
-   exemption does not apply to patterns).
-
----
-
-## CFG result and segment layout (`code_path.zig`)
-
-`CodePathBuilder.Result` is fully SoA and **arena-backed** — `finish()` transfers
-the builder's arena into the result instead of copying the arrays out:
-
-```
-bump_pools_active: bool
-seg_count: u32
-seg_codepath, seg_all_prev_start/end, seg_prev_start/end,
-  seg_looped_prev_start/end, seg_collapsed_prev_start/end: []const u32
-seg_reachable: []const u8
-seg_next: []const SegNextInfo
-codepaths: []const CodePath
-events: []const Event
-all_prev_targets, prev_targets, all_next_targets,
-  next_targets, looped_targets, collapsed_prev_targets: []const SegmentId
-cp_final_pool, cp_returned_pool, cp_thrown_pool: []const SegmentId
-arena: std.heap.ArenaAllocator
-```
-
-`Segment` stores `prev` adjacency as `[start,end)` ranges into the flat target
-pools (set once, immutable); the hot "next" adjacency is split into a 16-byte
-`SegNextInfo` sidecar (4 per cache line) because it is written on every
-`markUsed`/`markLooped`. `ForkContext` inlines its first `FC_INLINE_CAP` (= 2)
-segment slices and spills the rest to a heap list. When `Options.cfg_pool_alloc`
-is set, the prev-adjacency target pools are bump-allocated from a caller buffer
-(`bump_pools_active = true`) so a serializer can publish their offsets without
-copying.
-
-### Two-half assembly
-
-`resolveFullScope` → `ScopePart` (scopes/symbols/references + `ref_by_sym` +
-`ref_event_to_id`); `resolveFullCfg` → `CfgPart` (`code_path_result`,
-`node_reachable`, `loop_exit_reachable`, `ref_event_seg_ids`, `ref_event_alive`).
-`combineParts` aligns the two by the running `.reference`-event index (the two
-arrays are filled in identical event order, so index `k` aligns by construction),
-stamping each reference's `seg_id` and marking dead references' nodes unreachable.
-`ScopeCfgParallel.start`/`.join` runs the CFG half on a worker thread.
-
----
-
-## Tests and gates
-
-See [Conformance and Testing](Conformance-and-Testing). The robustness gate
-(`zig build conformance-semantic`) and the fuzz suite (`zig build test --fuzz`)
-are the two that most often catch regressions in this code; the default `zig build`
-also runs the `zbc` static analyzer over `src/`.
-
----
-
-Back to [Home](Home).
+- The parser is split across `expressions.zig`, `typescript.zig`, and `jsx.zig`,
+  which call back into `Parser` methods marked `pub` only to cross Zig's file
+  boundary. A `pub fn` on `Parser` is **not** public API; the supported surface is
+  `Parser.parse` / `parseWithOptions` / `parseWithLanguage*` and the
+  `semantic.SemanticAnalyzer` facade.
+- This page's `file:line` anchors are its contract with the source; update them
+  when you move the definitions they point at.

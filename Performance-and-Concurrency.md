@@ -1,128 +1,89 @@
-# Performance and Concurrency
+# Performance
 
-> **Who this is for:** performance engineers. These are *design* facts drawn from
-> the source — not benchmark numbers. File-level hot-path mechanics are in
-> [Internals](Internals-and-Contributing).
+This page is the set of techniques the implementation uses to keep allocation and
+cache misses down, each traceable to source. They are design choices rather than
+benchmarked outcomes: es-parser ships no benchmark harness, so the page makes no
+comparative speed claim.
 
-This page collects the performance-relevant design decisions in one place.
+## Struct-of-arrays everywhere
 
-## Data layout
+Nodes, tokens, scopes, symbols, and references are each a `std.MultiArrayList`, so
+every field is its own contiguous column. A pass that needs one field — every
+reference's `symbol_id`, every symbol's `name`, every token's
+`has_newline_before` — streams a dense array and pulls nothing else through cache.
+The AST's children live in a single flat `extra_data: []u32` rather than
+per-node heap lists. See [AST and Memory Layout](AST-and-Memory-Layout).
 
-- **Struct-of-arrays throughout.** Nodes, tokens, scopes, symbols, and references
-  are all `std.MultiArrayList`. A pass that needs one field streams a dense column
-  without dragging the others through cache — e.g. `SymbolTable.allNames()` /
-  `allFlags()` return single columns, and `ReferenceTable` can scan all
-  `symbol_id`s to count unresolved refs without touching node/scope data. See
-  [AST and Memory Layout](AST-and-Memory-Layout).
-- **Flat side tables, index identity.** Variable-arity children live in one
-  `extra_data: []u32`; nodes reference children by `u32` index, never by pointer.
-  No per-node heap allocation; the tree is contiguous and trivially serializable.
-- **Cached column pointers on hot paths.** The parser caches raw pointers into
-  the token and node columns (`tags_ptr`, `tok_starts_ptr`, `node_tags_ptr`, …)
-  so `peek()`/`nodeTag` skip `MultiArrayList.items(...)` reconstruction; the
-  lexer caches token columns similarly. The resolver hoists the event write
-  cursor (`ev_ptr`/`ev_len`).
-- **Packed events.** Each semantic event is a `packed struct(u64)` — eight per
-  64-byte line. The CFG splits the hot "next" adjacency into a 16-byte
-  `SegNextInfo` sidecar so `markUsed`/`markLooped` touch a quarter cache line.
+## One event stream, no second walk
 
-## Pre-sizing
+The semantic phase does not walk the AST; it replays a flat array of 8-byte events
+the parser emitted, eight to a cache line, skipping every literal and operator
+that has no scoping meaning. This is the single biggest structural decision and it
+is covered in [Architecture](Architecture#why-a-flat-event-stream-beats-a-scope-walk).
 
-The parser sizes `nodes` and `extra_data` to `@max(sizing_count * 3 / 4, 1)`
-(`sizing_count` = `tokens.len`, or the caller's `capacity_hint` in streaming
-mode) — about 0.75 entries per token — so the hot `addNode`/event-push paths hit
-`appendAssumeCapacity`. The lexer pre-sizes the token list to
-`@max(src.len / 2 + 16, 64)` and grows geometrically (`cap*2 + 16`). `max_nodes`
-is a hard ceiling of `sizing_count * 16`, checked in `addNode`. Recursion is
-bounded at `max_recursion_depth = 400` to turn deep nesting into a diagnostic
-rather than a stack overflow.
+## Pre-sized buffers
 
-## SIMD
+The parser sizes `nodes` and `extra_data` to `tokens.len * 3/4` before parsing
+(parser.zig:657) — roughly 0.75 nodes per token — so the common case writes through
+cached raw pointers with no growth. It is an estimate, not a hard bound: an
+overflow takes a cold path that doubles the buffer and refreshes the cached
+pointers (`refreshNodePtrs`). The token columns are the exception — see below.
 
-The lexer and line-index code use 16-wide byte vectors (`@Vector(16, u8)`):
+## Mutable, cached column pointers
 
-- `asciiIdentEnd` scans an identifier run 16 bytes at a time, classifying
-  `[A-Za-z0-9_$]` with a lowercase fold and range compares, and jumping to the
-  first non-match with `@ctz`. Pure-ASCII identifiers (the common case) never
-  decode UTF-8.
-- `lineTerminatorScan` (comment/regex line scanning) and `computeLineStarts`
-  (the lazy line index) skip 16-byte windows that contain no `\n`/`\r`/`0xE2`
-  candidate, falling to scalar handling only on windows that do.
+`peek` and friends read tokens through cached raw column pointers — `tags_ptr` and
+`tok_starts_ptr` (parser.zig:224, :232) — rather than re-deriving the
+`MultiArrayList` slices each time. These stay valid because the token columns are
+the lexer's finalized output — the parser borrows them and never grows them (the
+node and event pointers are re-cached if their buffers grow). Those stable token
+pointers are what let the TypeScript layer rewrite `>>` into `>` in place (O(1),
+visible to the next `peek`); see
+[TypeScript and JSX](TypeScript-and-JSX#backtracking-2--the-token-rewrite-log).
+
+## SIMD where it pays
+
+The lexer vectorizes the inner scans that dominate its time — identifier runs,
+line-terminator hunts, comment and template bodies — all 16 bytes wide with a
+scalar tail (scalar_lexer.zig:223). Whitespace skipping stays scalar. Line-start
+computation for diagnostics is the same 16-wide scan (span.zig:85). Details in
+[Lexer and Tokens](Lexer-and-Tokens#simd-scans).
 
 ## Keyword recognition
 
-`keywordLookup` is a hand-rolled perfect hash, not a hash map: a length gate, an
-O(1) comptime first-char bitset (`KW_FC_MASK[len]`), then `switch(len)` →
-`switch(first_char)` with each candidate compared as one packed `u64` word — at
-most two comparisons. After `.`/`?.` the keyword test is skipped entirely
-(the next identifier is a property name).
+Keyword recognition gates on a comptime first-char bitset and a packed-`u64`
+compare (no hash, no table), so an identifier exits in a couple of comparisons and the hot path skips
+the lookup entirely after `.` / `?.` (lexer.zig:210, :178). See
+[Lexer and Tokens](Lexer-and-Tokens#keyword-recognition).
 
 ## Lazy work
 
-- **Line starts are not produced by the lexer.** `span.LineIndex` builds the
-  line-start table on first location lookup and caches it, so a clean file that
-  emits no diagnostics never pays for it.
-- **Comments are opt-in** (a `CommentSink` must be supplied).
-- **Parents are on demand** (`build_parents`), built in one forward pass.
-- **CFG is toggleable** (`need_cfg`) — skipping it removes a large fraction of
-  semantic work when no flow-dependent rule is active.
-- **Ref ranges are toggleable** (`build_ref_ranges`); when on, grouping is a
-  counting sort (O(n + k)), not a comparison sort.
-- **Redeclaration checks are opt-in** (`diagnose_redeclare`).
+Several costs are paid only when asked for:
+
+    line starts     built on the first diagnostic, via span.LineIndex
+    parent links    built only when build_parents is set (semantic.zig:146)
+    CFG + reachability   skipped when need_cfg = false
+    comment trivia  collected only when a CommentSink is supplied
 
 ## Resolver hot structures
 
-Reference resolution fronts a `scope_map` HashMap with a 512-entry direct-mapped
-`ref_cache` (`hash & 511`) to absorb repeated lookups of the same identifier;
-`hoist_map` gives O(1) per-level ancestor probing in the unresolved retry pass;
-`undo_stacks` restore visibility in O(1) per shadowed name on scope close. See
-[Semantic Analysis](Semantic-Analysis#the-resolver).
-
-## Streaming pipelines (scaffolding — not wired in-tree)
-
-> **Status:** the streaming machinery below is **designed but not driven by any
-> in-tree code.** Parsing and analysis are single-threaded in every path this
-> library ships. Verify before relying on it: the lexer never publishes a token
-> count (`TokenizeOptions.publish_to` / `publish_batch_mask` have **zero**
-> consumers in `scalar_lexer.zig`), nothing constructs `StreamingHooks`, and the
-> only `std.Thread.spawn` in the library is the resolver's scope/CFG split — which
-> is itself **opt-in and uncalled** by `analyze` (see below). Treat this section
-> as a description of the plumbing a downstream driver could use, not of a
-> working default.
-
-The parser *side* of a lex→parse pipeline is implemented:
-`ParseOptions.streaming` (`StreamingHooks`) carries `published_len` /
-`lex_done` atomics, and the parser's pump (`refreshParsedLen`, the
-`peekSlow`/`peekAtSlow` slow paths) blocks until more tokens are published or EOF
-is signaled. The 3-stage hooks (`events_publish_to`, `ast_view_out`,
-`ast_ready`) and the parser-side publish at statement boundaries
-(event stream `PUBLISH_BATCH = 4096` in `scope_events.zig`) are also present, as
-is the lexer-side token batch size (`PUBLISH_BATCH = 1024` in
-`lexer_helpers.zig`). What is missing is a producer: no in-tree code spawns a
-concurrent lexer or wires `publish_to`, so the pump never sees a concurrently
-growing token stream.
-
-The design constraint these hooks are built around is real and worth knowing:
-shared buffers (`nodes`, `scope_events`, …) are pre-sized to safe upper bounds and
-**must not realloc** mid-parse, because a consumer thread would hold raw pointers
-into them — which is why streaming would size from `capacity_hint` and the parser
-uses `appendAssumeCapacity` throughout.
-
-The resolver also exposes a scope/CFG parallel split
-(`ScopeCfgParallel.start`/`.join` + `combineParts`) — the library's only actual
-`Thread.spawn`. It too is opt-in: the default `analyze`/`analyzeWithOptions` path
-calls the single-threaded `resolveFull` (or `resolveFullScope` when `need_cfg` is
-off), never `ScopeCfgParallel`. So even the implemented parallelism is not on by
-default.
+Reference resolution fronts the name-hash map (`scope_map`) with a 512-entry
+direct-mapped L1 cache — `{hash: u64, sym: SymbolId}`, 8 KB total
+(event_resolver.zig:409) — so the common "resolve to an already-visible binding"
+case is a single indexed probe. Two-phase resolution (immediate, then a retry over
+the unresolved queue) means the resolver never re-walks the tree to close forward
+references. See [Semantic Analysis](Semantic-Analysis#the-resolver).
 
 ## The zeroing-allocator contract
 
-The analyzer reads sentinel-initialized buffers assuming fresh memory is zero.
-Use an `ArenaAllocator` over `std.heap.page_allocator` (zeroed OS pages) or wrap
-with `semantic.ZeroingAllocator`. A raw GPA, or an arena over `c_allocator`, can
-crash in `ReleaseFast`. This is a caller contract (no runtime probe is possible —
-see [Semantic Analysis](Semantic-Analysis#the-facade-and-result)).
+The binder and CFG builder read sentinel-initialized buffers where `0` means
+"none", so they assume fresh memory is zeroed. The analyzer therefore requires a
+zero-filling allocator — an arena over `page_allocator`, or the bundled
+`ZeroingAllocator` (semantic.zig:94). This is a deliberate trade: skipping
+explicit initialization of those buffers in exchange for a caller contract. See
+[Semantic Analysis](Semantic-Analysis#the-allocator-contract).
 
----
+## Threading
 
-Next: [API Reference](API-Reference) · [Architecture](Architecture)
+Every path es-parser executes is single-threaded. The stable-token-pointer
+property above is the load-bearing invariant on the parse path; nothing the
+library executes spawns a thread.

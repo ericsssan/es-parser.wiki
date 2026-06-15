@@ -1,131 +1,74 @@
 # API Reference
 
-> **Who this is for:** consumers. This is the whole supported surface; you do not
-> need any other page to use es-parser (though [Building](Building-and-Integration)
-> covers installation and the gotchas are flagged inline below).
+This is the whole supported surface: the lexer, the parser, the `Ast` accessors,
+and the semantic facade. Everything is reached through `const es = @import("es_parser")`.
 
-The supported surface (`src/root.zig`). The **Stable API** is the pipeline plus
-the data types; the **Advanced** modules expose semantic internals for tooling
-that reaches below the `semantic` facade.
+## Lexing
 
-```zig
-// Stable
-pub const ast        = @import("ast.zig");
-pub const token      = @import("token.zig");
-pub const span       = @import("span.zig");
-pub const diagnostic = @import("diagnostic.zig");
-pub const Lexer      = @import("lexer.zig");
-pub const Parser     = @import("parser.zig").Parser;
-pub const scope      = @import("scope.zig");
-pub const symbol     = @import("symbol.zig");
-pub const reference  = @import("reference.zig");
-pub const semantic   = @import("semantic.zig");
+    es.Lexer.tokenize(alloc, src)                     // .js, script mode    (lexer.zig:24)
+    es.Lexer.tokenizeWithLanguage(alloc, src, lang)   // lang ∈ .js .jsx .ts .tsx .dts (lexer.zig:27)
+    es.Lexer.tokenizeWithOptions(alloc, src, lang, is_module)  //           (lexer.zig:30)
 
-// Advanced
-pub const debug, code_path, layout, parent_builder,
-          scope_events, event_resolver, scalar_lexer;
-```
-
-## Languages
+Each returns a `TokenizeResult` you `deinit` separately from the AST — the parser
+borrows its token slice but does not own it:
 
 ```zig
-pub const token.Language = enum { js, ts, jsx, tsx, dts };
-Language.isTs(self) bool        // ts, tsx, dts
-Language.isJsx(self) bool       // jsx, tsx
-Language.fromExtension(name) ?Language
+var lr = try es.Lexer.tokenizeWithLanguage(allocator, source, .ts);
+defer lr.deinit(allocator);
 ```
 
-`fromExtension` recognizes `.tsx`; `.d.ts`/`.d.mts`/`.d.cts` → `dts`;
-`.ts`/`.mts`/`.cts` → `ts`; `.jsx` → `jsx`; `.js`/`.mjs`/`.cjs` → `js`.
+## Parsing
 
-## Lexer
+    es.Parser.parse(alloc, src, tokens)                            // emit_events on (parser.zig:458)
+    es.Parser.parseWithOptions(alloc, src, tokens, opts)           //                (parser.zig:526)
+    es.Parser.parseWithLanguage(alloc, src, tokens, lang, is_mod)  //                (parser.zig:534)
 
-```zig
-Lexer.tokenize(alloc, source) !TokenizeResult                        // .js, defaults
-Lexer.tokenizeWithLanguage(alloc, source, lang) !TokenizeResult
-Lexer.tokenizeWithOptions(alloc, source, lang, is_module: bool) !TokenizeResult
-Lexer.tokenizeWithAllOptions(alloc, source, lang, opts: TokenizeOptions) !TokenizeResult
-```
+`ParseOptions` (parser.zig:466): `language` (default `.js`), `is_module`
+(`false`), `global_return` (`false`), `is_strict` (`null` → follows `is_module`),
+`annex_b` (`true`), `experimental_decorators` (`false`), `emit_events` (`false`,
+but `parse` sets it `true`), and `events_out`. The returned `Ast` owns its `nodes`,
+`extra_data`, and event buffers; `tree.deinit(allocator)` frees them (but not the
+tokens). `tree.errors` is `[]const Diagnostic`.
 
-`TokenizeResult { tokens: TokenList, comment_starts/ends/kinds, comment_count }`
-— call `lr.deinit(alloc)`. Pass `lr.tokens.slice()` to the parser. The token
-list is **not** owned by the `Ast`; free it after the `Ast`. See
-[Lexer and Tokens](Lexer-and-Tokens).
+## Reading the AST
 
-## Parser
+`Ast` exposes O(1) typed accessors (ast.zig:810):
 
-```zig
-Parser.parse(alloc, source, tokens: TokenList.Slice) !Ast            // events on by default
-Parser.parseWithOptions(alloc, source, tokens, opts: ParseOptions) !Ast
-Parser.parseWithLanguage(alloc, source, tokens, language, is_module_file) !Ast
-Parser.parseWithLanguageOpts(alloc, source, tokens, language, is_module_file, annex_b) !Ast
-```
+    nodeTag(i)        nodeMainToken(i)     nodeData(i) → .{ lhs, rhs }
+    tokenTag(t)       tokenStart(t)        tokenText(t)
+    extraData(T, i)   extraSlice(range)    nodeName(i)
 
-`ParseOptions`: `language`, `is_module`, `global_return`, `is_strict` (`?bool`,
-defaults to `is_module`), `annex_b` (default `true`), `experimental_decorators`,
-`events_out` (emit into a caller-owned `ScopeEventStream`), `emit_events` (emit
-into `Ast.scope_events`), `streaming` (`?StreamingHooks`). Call `tree.deinit(alloc)`.
-See [Parser](Parser) and [Performance and Concurrency](Performance-and-Concurrency#streaming-pipelines).
-
-### Reading the AST
-
-`Ast` exposes `nodeTag`, `nodeMainToken`, `nodeData`, `tokenTag`, `tokenStart`,
-`tokenText`, `extraData(T, index)`, `extraSlice(range)`, `nodeSpan`, `nodeName`.
-ESTree type strings come from `layout.tag_names[ordinal]` (or the C-ABI
-`ez_tag_name`). End positions for compound nodes come from `node_end_toks`. See
+`NodeIndex` is `enum(u32)` with `root = 0` and `none = maxInt`. For the encoding of
+`lhs`/`rhs` per tag, the `extra_data` payload structs, span recovery via
+`node_end_toks`, and the ESTree name table, see
 [AST and Memory Layout](AST-and-Memory-Layout).
 
 ## Semantic analysis
 
-```zig
-semantic.SemanticAnalyzer.analyze(alloc, &tree) !SemanticResult              // module mode
-semantic.SemanticAnalyzer.analyzeModule(alloc, &tree, is_module: bool) !SemanticResult
-semantic.SemanticAnalyzer.analyzeWithGlobals(alloc, &tree, globals: []const u8) !SemanticResult
-semantic.SemanticAnalyzer.analyzeWithOptions(alloc, &tree, opts: Options) !SemanticResult
-```
+    es.semantic.SemanticAnalyzer.analyze(alloc, &tree)                  // module mode (semantic.zig:180)
+    es.semantic.SemanticAnalyzer.analyzeModule(alloc, &tree, is_module)
+    es.semantic.SemanticAnalyzer.analyzeWithGlobals(alloc, &tree, globals)
+    es.semantic.SemanticAnalyzer.analyzeWithOptions(alloc, &tree, opts)  //            (semantic.zig:203)
 
-`Options`: `is_module` (default `true`), `globals` (null-separated names),
-`build_parents` (default `false`), `build_ref_ranges` (default `true`),
-`need_cfg` (default `true`), `diagnose_redeclare` (default `false`), `annex_b`
-(default `true`).
+`Options` (semantic.zig:141): `is_module` (`true`), `globals` (null-separated
+names), `build_parents` (`false`), `build_ref_ranges` (`true`), `need_cfg`
+(`true`), `diagnose_redeclare` (`false`), `annex_b` (`true`). The result
+(`SemanticResult`, semantic.zig:24) carries `scopes`, `symbols`, `references`,
+`diagnostics`, `node_reachable`, `loop_exit_reachable`, `code_path_result`, and —
+when requested — `parent_indices` and `ref_by_sym`. `deinit(allocator)` frees it.
 
-Returns `error.MissingScopeEvents` if the AST carries no events (parse with
-`emit_events`). **The allocator must zero-fill fresh allocations** — use an arena
-over `page_allocator` or `semantic.ZeroingAllocator`. Call `sem.deinit(alloc)`.
-
-`SemanticResult` fields: `scopes: ScopeTree`, `symbols: SymbolTable`,
-`references: ReferenceTable`, `diagnostics`, `node_reachable`,
-`loop_exit_reachable`, `code_path_result` (`?CodePathBuilder.Result`),
-`parent_indices` (iff `build_parents`), `ref_by_sym` (iff `build_ref_ranges`).
-See [Semantic Analysis](Semantic-Analysis).
-
-### Querying scopes / symbols / references
-
-- `ScopeTree`: `parent`, `kind`, `getFlags`, `nodeId`, `nearestVarScope` (O(1)),
-  `nearestFunctionScope`, `isStrictMode`, `depth`, `isAncestor`,
-  `getBindingsStart`/`getBindingsCount` (range into the symbol table).
-- `SymbolTable`: `getName`, `getFlags`, `getScope`, `getBindingKind`,
-  `getDeclNode`, `getRefRange`, `isUsed`, `isInTDZ`, `isImmutable`,
-  `isImplicitGlobal`, `allNames`, `allFlags`.
-- `ReferenceTable`: `getSymbol`, `isResolved`, `getKind`, `getNode`, `getScope`,
-  `count`, `unresolvedCount`.
+Two caller obligations: the AST must have been parsed with events on (else
+`error.MissingScopeEvents`), and the allocator must zero-fill — an arena over
+`page_allocator`, or `semantic.ZeroingAllocator` (semantic.zig:94). See
+[Semantic Analysis](Semantic-Analysis).
 
 ## Diagnostics
 
-```zig
-pub const diagnostic.Severity = enum { @"error", warning, info, hint };
-pub const diagnostic.Diagnostic = struct { message: []const u8, span: Span, severity: Severity };
-```
+`Diagnostic { message, span, severity }` with a four-tier `Severity` —
+`.@"error"`, `.warning`, `.info`, `.hint` (diagnostic.zig:5). Filter by severity;
+parse `errors` and semantic `diagnostics` are separate lists.
 
-`Diagnostic.format(line_starts, source, file_path, writer)` →
-`file:line:col: severity: message`; `formatContext(...)` adds a caret line;
-`diagnostic.formatJson(...)` emits a JSON array. Line/column come from
-`span.Location.fromLineStarts` over a line-start table — build one lazily with
-`span.LineIndex.init(alloc, source)` and `li.locate(offset)`, or call
-`span.computeLineStarts(alloc, source)` directly. Parse diagnostics are in
-`tree.errors`; semantic diagnostics in `sem.diagnostics`. Filter by `.severity`.
-
-## End-to-end example
+## End to end
 
 ```zig
 const es = @import("es_parser");
@@ -134,23 +77,13 @@ var lr = try es.Lexer.tokenizeWithLanguage(allocator, source, .ts);
 defer lr.deinit(allocator);
 
 var tree = try es.Parser.parseWithOptions(allocator, source, lr.tokens.slice(), .{
-    .language = .ts,
-    .is_module = true,
-    .emit_events = true,
+    .language = .ts, .is_module = true, .emit_events = true,
 });
 defer tree.deinit(allocator);
 
-// Use an arena over page_allocator for the zeroing contract.
-var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-defer arena.deinit();
-var sem = try es.semantic.SemanticAnalyzer.analyzeWithOptions(arena.allocator(), &tree, .{
-    .is_module = true,
-    .build_parents = true,
-    .diagnose_redeclare = true,
-});
-defer sem.deinit(arena.allocator());
+for (tree.errors) |d|
+    if (d.severity == .@"error") std.debug.print("{s}\n", .{d.message});
+
+var sem = try es.semantic.SemanticAnalyzer.analyze(allocator, &tree);  // zeroing allocator
+defer sem.deinit(allocator);
 ```
-
----
-
-Next: [Building and Integration](Building-and-Integration) · [Architecture](Architecture)
